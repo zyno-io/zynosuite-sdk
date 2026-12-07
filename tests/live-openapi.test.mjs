@@ -4,7 +4,7 @@ import { test } from 'node:test';
 
 import { contractDigest, generateContracts } from '../scripts/generate-openapi.mjs';
 import { fetchLiveOpenApi, liveSpecUrls, verifyReleaseOpenApi } from '../scripts/live-openapi.mjs';
-import { internalAlphaVersion, prepareLiveRelease, releaseVersion } from '../scripts/prepare-live-release.mjs';
+import { internalAlphaVersion, prepareTaggedRelease } from '../scripts/prepare-live-release.mjs';
 
 async function gatewayFixture() {
     const source = await readFile(new URL('../src/generated/openapi.gateway.json', import.meta.url), 'utf8');
@@ -25,38 +25,19 @@ test('live generation keeps the browser allowlist and includes newly published o
     assert.throws(() => generateContracts(JSON.stringify(doc)), /Required App SDK operation absent/);
 });
 
-test('release candidate pins exact live bytes and skips documentation-only changes', async () => {
+test('a stable tag pins the version and exact gateway bytes', async () => {
     const doc = await gatewayFixture();
-    const refs = new Map([
-        ['refs/heads/main', 'public-head'],
-        ['refs/tags/v0.1.0', 'current-stable']
-    ]);
-    const args = { base: '0.1.0-alpha.1', sourceCommit: 'current-source', publicRefs: refs, internalVersions: [] };
-    const first = await prepareLiveRelease({ ...args, raw: Buffer.from(JSON.stringify(doc)) });
-    assert.equal(first.manifest.version, '0.1.1');
-    assert.equal(first.manifest.previousPublicHead, 'public-head');
-    const archived = verifyReleaseOpenApi(first.archive, first.manifest);
-    assert.deepEqual(JSON.parse(archived), doc);
-    doc.paths['/crm/contacts'].get.description = 'A revised description';
-    const docsOnly = await prepareLiveRelease({ ...args, previousManifest: first.manifest, raw: Buffer.from(JSON.stringify(doc)) });
-    assert.equal(docsOnly, undefined);
-    assert.ok(await prepareLiveRelease({ ...args, previousManifest: first.manifest, raw: Buffer.from(JSON.stringify(doc)), force: true }));
-    doc.paths['/crm/contacts'].get.parameters.push({ name: 'newFilter', in: 'query', schema: { type: 'string' } });
-    const changed = generateContracts(JSON.stringify(doc));
-    assert.notEqual(contractDigest(changed), first.manifest.contractSha256);
+    const raw = Buffer.from(JSON.stringify(doc));
+    const release = prepareTaggedRelease(raw, 'v0.1.1', 'approved-source');
+    assert.equal(release.manifest.version, '0.1.1');
+    assert.equal(release.manifest.sourceCommit, 'approved-source');
+    assert.deepEqual(verifyReleaseOpenApi(release.archive, release.manifest), raw);
+    assert.throws(() => prepareTaggedRelease(raw, 'v0.1.1-alpha.1', 'approved-source'), /stable version tag/);
 });
 
-test('internal versions use pipeline IIDs and stable allocation ignores previews', () => {
+test('internal versions use pipeline IIDs', () => {
     assert.equal(internalAlphaVersion('0.1.0-alpha.1', '42'), '0.1.0-alpha.42');
     assert.throws(() => internalAlphaVersion('0.1.0', undefined), /pipeline IID/);
-    assert.deepEqual(releaseVersion('0.1.0-alpha.1', ['0.1.0-alpha.1'], ['0.1.0-alpha.2']), {
-        version: '0.1.0',
-        previousVersion: undefined
-    });
-    assert.deepEqual(releaseVersion('0.1.0-alpha.1', ['0.1.0'], ['0.1.1']), {
-        version: '0.1.2',
-        previousVersion: '0.1.0'
-    });
 });
 
 test('live fetch stays on the selected public environment and fails on HTTP errors', async () => {

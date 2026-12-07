@@ -1,10 +1,10 @@
 # Development and contributions
 
-Development, planning, issues and merge requests live in the private [ZynoSuite SDK GitLab project](https://git.s24.dev/signal24/products/zyno/zynosuite-sdk). Team members should clone that repository and open MRs against `_dev` there.
+Development, planning, issues and merge requests live in the private [ZynoSuite SDK GitLab project](https://git.s24.dev/signal24/products/zyno/zynosuite-sdk). Team members should clone that repository and open MRs against `main` there.
 
 The GitHub repository contains approved public releases only. Pull requests and issues are disabled there. Contact ZynoSuite support for access or to report a problem.
 
-See [RELEASING.md](RELEASING.md) for checks and the explicit release approval process. Merges to `_dev` publish an internal npm preview. Promote `_dev` to `_production` to release publicly.
+See [RELEASING.md](RELEASING.md) for checks and the explicit release approval process. Merges to `main` publish an internal npm preview. A protected stable tag on `main` approves a public release.
 
 ## What lives where
 

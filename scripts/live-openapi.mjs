@@ -8,6 +8,12 @@ export const liveSpecUrls = Object.freeze({
     production: 'https://api.zyno.app/openapi.json'
 });
 
+export function stableReleaseVersion(tag) {
+    const match = /^v((?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*))$/.exec(tag ?? '');
+    if (!match) throw new Error('SDK release requires a stable version tag (vMAJOR.MINOR.PATCH)');
+    return match[1];
+}
+
 export function sha256(bytes) {
     return createHash('sha256').update(bytes).digest('hex');
 }

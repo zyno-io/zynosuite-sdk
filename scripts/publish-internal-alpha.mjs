@@ -7,10 +7,10 @@ import { join, resolve } from 'node:path';
 import { internalAlphaTag, internalRegistry } from './registries.mjs';
 
 const { CI_COMMIT_BRANCH, CI_COMMIT_REF_PROTECTED, CI_COMMIT_SHA, PRIVATE_NPM_PUBLISHER_TOKEN } = process.env;
-if (CI_COMMIT_BRANCH !== '_dev' || CI_COMMIT_REF_PROTECTED !== 'true') throw new Error('Internal previews require protected _dev');
-const remoteHead = execFileSync('git', ['ls-remote', 'origin', 'refs/heads/_dev'], { encoding: 'utf8' }).split(/\s/, 1)[0];
+if (CI_COMMIT_BRANCH !== 'main' || CI_COMMIT_REF_PROTECTED !== 'true') throw new Error('Internal previews require protected main');
+const remoteHead = execFileSync('git', ['ls-remote', 'origin', 'refs/heads/main'], { encoding: 'utf8' }).split(/\s/, 1)[0];
 if (remoteHead !== CI_COMMIT_SHA) {
-    console.log('A newer _dev commit is available. Skipping this preview.');
+    console.log('A newer main commit is available. Skipping this preview.');
     process.exit(0);
 }
 

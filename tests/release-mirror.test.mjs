@@ -36,7 +36,7 @@ function fixture(t) {
     git('push', 'origin', 'main', 'main:refs/heads/internal-planning');
     const candidate = join(directory, 'candidate');
     mkdirSync(candidate);
-    const prepare = (commit, version = '0.1.0', previousPublicHead = null) => {
+    const prepare = (commit, version = '0.1.0') => {
         const openapi = Buffer.from('{"openapi":"3.1.0"}');
         writeFileSync(join(candidate, 'openapi.json.gz'), gzipSync(openapi));
         writeFileSync(
@@ -47,7 +47,6 @@ function fixture(t) {
                 channel: 'production',
                 url: liveSpecUrls.production,
                 sourceCommit: commit,
-                previousPublicHead,
                 openapiSha256: sha256(openapi),
                 contractSha256: sha256(openapi)
             })
@@ -55,28 +54,45 @@ function fixture(t) {
     };
     const options = { cwd, source, destination, approvedTag: 'v0.1.0', commit: git('rev-parse', 'HEAD'), candidate };
     prepare(options.commit);
+    const approve = (tag, commit = git('rev-parse', 'HEAD')) => {
+        git('tag', '-a', tag, commit, '-m', `Approve ${tag}`);
+        git('push', source, `refs/tags/${tag}`);
+    };
+    approve(options.approvedTag);
     const publicRefs = () => git('ls-remote', '--heads', '--tags', destination);
-    return { git, options, publicRefs, prepare };
+    return { git, options, publicRefs, prepare, approve };
 }
 
 test('public mirror requires the exact version approval before writing refs', t => {
     const { options, publicRefs } = fixture(t);
-    for (const approvedTag of [undefined, '', 'true', 'v0.2.0']) {
-        assert.throws(() => mirrorApprovedRelease({ ...options, approvedTag }), /Explicit approval/);
+    for (const approvedTag of [undefined, '', 'true', 'v0.2.0-alpha.1']) {
+        assert.throws(() => mirrorApprovedRelease({ ...options, approvedTag }), /stable version tag/);
     }
     assert.equal(publicRefs(), '');
 });
 
 test('public mirror reads the version from the prepared candidate', t => {
-    const { options, publicRefs } = fixture(t);
-    writeFileSync(join(options.cwd, 'package.json'), JSON.stringify({ version: '0.2.0' }));
-    assert.throws(() => mirrorApprovedRelease({ ...options, approvedTag: 'v0.2.0' }), /Explicit approval must name v0\.1\.0/);
+    const { options, publicRefs, approve } = fixture(t);
+    assert.throws(() => mirrorApprovedRelease({ ...options, approvedTag: 'v0.2.0' }), /GitLab tag.*checkout/);
+    approve('v0.2.0');
+    assert.throws(() => mirrorApprovedRelease({ ...options, approvedTag: 'v0.2.0' }), /candidate does not match the approved tag/);
     assert.equal(publicRefs(), '');
 });
 
 test('first approved release creates only public main and its tag and can be retried', t => {
     const { git, options, publicRefs } = fixture(t);
+    const hook = join(options.destination, 'hooks', 'post-receive');
+    const events = join(options.cwd, 'public-events');
+    writeFileSync(
+        hook,
+        `#!/bin/sh
+printf 'push\\n' >> '${events}'
+while read old new ref; do printf '%s\\n' "$ref"; done >> '${events}'
+`,
+        { mode: 0o700 }
+    );
     const approved = mirrorApprovedRelease(options);
+    assert.equal(readFileSync(events, 'utf8'), 'push\nrefs/heads/main\npush\nrefs/tags/v0.1.0\n');
     assert.equal(approved.tag, 'v0.1.0');
     assert.notEqual(approved.commit, options.commit);
     assert.equal(git('--git-dir', options.destination, 'rev-list', '--count', 'main'), '1');
@@ -129,21 +145,59 @@ esac
 });
 
 test('a second release has only the previous public release as its parent', t => {
-    const { git, options, prepare } = fixture(t);
+    const { git, options, prepare, approve } = fixture(t);
     const first = mirrorApprovedRelease(options);
-    prepare(options.commit, '0.1.1', first.commit);
+    prepare(options.commit, '0.1.1');
+    approve('v0.1.1');
     const second = mirrorApprovedRelease({ ...options, approvedTag: 'v0.1.1' });
     assert.equal(JSON.parse(git('--git-dir', options.destination, 'show', 'main:package.json')).version, '0.1.1');
     assert.equal(git('--git-dir', options.destination, 'rev-list', 'main'), [second.commit, first.commit].join('\n'));
 });
 
-test('stale default-branch pipelines cannot publish their earlier checkout', t => {
-    const { git, options, publicRefs } = fixture(t);
+test('a tag can release a previously merged commit after internal main advances', t => {
+    const { git, options } = fixture(t);
     git('commit', '--allow-empty', '-m', 'New internal head\n\nCo-authored-by: Codex <codex@openai.com>');
     git('push', 'origin', 'main');
     git('checkout', '--detach', options.commit);
-    assert.throws(() => mirrorApprovedRelease(options), /stale/);
+    assert.equal(mirrorApprovedRelease(options).tag, 'v0.1.0');
+});
+
+test('a protected tag on an unmerged commit cannot reach GitHub', t => {
+    const { git, options, publicRefs, prepare, approve } = fixture(t);
+    git('commit', '--allow-empty', '-m', 'Unmerged commit\n\nCo-authored-by: Codex <codex@openai.com>');
+    const commit = git('rev-parse', 'HEAD');
+    approve('v0.1.1', commit);
+    prepare(commit, '0.1.1');
+    assert.throws(() => mirrorApprovedRelease({ ...options, commit, approvedTag: 'v0.1.1' }), /on GitLab main/);
     assert.equal(publicRefs(), '');
+});
+
+test('backfilling an older source commit keeps the newest export on main', t => {
+    const { git, options, prepare, approve } = fixture(t);
+    git('commit', '--allow-empty', '-m', 'New release\n\nCo-authored-by: Codex <codex@openai.com>');
+    const commit = git('rev-parse', 'HEAD');
+    git('push', 'origin', 'main');
+    prepare(commit, '0.1.1');
+    approve('v0.1.1', commit);
+    const release = mirrorApprovedRelease({ ...options, commit, approvedTag: 'v0.1.1' });
+    git('checkout', '--detach', options.commit);
+    prepare(options.commit);
+    const backfill = mirrorApprovedRelease(options);
+    assert.equal(git('--git-dir', options.destination, 'rev-parse', 'main'), release.commit);
+    assert.equal(git('--git-dir', options.destination, 'rev-parse', 'v0.1.0'), backfill.commit);
+    assert.equal(mirrorApprovedRelease(options).commit, backfill.commit);
+});
+
+test('retrying after a rejected tag push completes the same public commit', t => {
+    const { git, options } = fixture(t);
+    const hook = join(options.destination, 'hooks', 'pre-receive');
+    writeFileSync(hook, '#!/bin/sh\nread old new ref\ncase "$ref" in refs/tags/*) exit 1;; esac\n', { mode: 0o700 });
+    assert.throws(() => mirrorApprovedRelease(options), /hook declined/);
+    const head = git('--git-dir', options.destination, 'rev-parse', 'main');
+    rmSync(hook);
+    const release = mirrorApprovedRelease(options);
+    assert.equal(release.commit, head);
+    assert.equal(git('--git-dir', options.destination, 'rev-parse', 'v0.1.0'), head);
 });
 
 test('an existing conflicting public tag is immutable', t => {
@@ -152,9 +206,8 @@ test('an existing conflicting public tag is immutable', t => {
     git('push', options.destination, 'HEAD:refs/tags/v0.1.0');
     git('checkout', '--detach', options.commit);
     const before = publicRefs();
-    assert.throws(() => mirrorApprovedRelease(options), /Immutable release tag/);
+    assert.throws(() => mirrorApprovedRelease(options), /approved SDK release export/);
     assert.equal(publicRefs(), before);
-    assert.equal(git('ls-remote', '--tags', options.source), '');
 });
 
 test('unexpected public development branches stop publication', t => {
@@ -170,19 +223,18 @@ test('divergent public history is never force-pushed', t => {
     const unrelated = git('commit-tree', 'HEAD^{tree}', '-m', 'Unrelated root\n\nCo-authored-by: Codex <codex@openai.com>');
     git('push', options.destination, `${unrelated}:refs/heads/main`);
     const before = publicRefs();
-    assert.throws(() => mirrorApprovedRelease(options), /public main has advanced/);
+    assert.throws(() => mirrorApprovedRelease(options), /approved SDK release export/);
     assert.equal(publicRefs(), before);
 });
 
-test('GitLab preview and stable jobs have separate protected-branch gates', () => {
+test('GitLab gates previews on protected main and stable releases on protected tags', () => {
     const path = new URL('../.gitlab-ci.yml', import.meta.url);
     if (existsSync(path)) {
         const internal = parse(readFileSync(path, 'utf8'));
         const release = internal.publish_github_release;
-        assert.equal(release.rules.length, 2);
-        assert.match(release.rules[0].if, /"_production".*CI_COMMIT_REF_PROTECTED.*"push"/);
-        assert.equal(release.rules[1].when, 'manual');
-        assert.match(internal.publish_internal_alpha.rules[0].if, /"_dev".*CI_COMMIT_REF_PROTECTED/);
+        assert.equal(release.rules.length, 1);
+        assert.match(release.rules[0].if, /"push".*CI_COMMIT_REF_PROTECTED.*CI_COMMIT_TAG/);
+        assert.match(internal.publish_internal_alpha.rules[0].if, /"main".*CI_COMMIT_REF_PROTECTED/);
         assert.equal(release.environment.name, 'github-release');
         assert.deepEqual(release.needs, ['prepare_sdk_release', 'dependency_scan']);
         assert.deepEqual(internal.prepare_sdk_release.artifacts.paths, ['.working/release/']);
@@ -240,20 +292,24 @@ test('an existing npm version must match the tested release archive byte for byt
     const different = run('sha512-different');
     assert.equal(different.status, 1);
     assert.match(different.stderr, /already exists with a different archive/);
-    const firstPublish = spawnSync(
-        'sh',
-        [
-            '-c',
-            `
-          npm() {
-            if [ "$1" = view ]; then return 1; fi
-            printf '%s\n' "$*"
-          }
-          ${step.run}
-        `
-        ],
-        { cwd, encoding: 'utf8' }
-    );
-    assert.equal(firstPublish.status, 0, firstPublish.stderr);
-    assert.match(firstPublish.stdout, /publish .* --tag latest/);
+    const publish = distTag =>
+        spawnSync(
+            'sh',
+            [
+                '-c',
+                `
+                  npm() {
+                    if [ "$1" = view ]; then return 1; fi
+                    printf '%s\n' "$*"
+                  }
+                  ${step.run}
+                `
+            ],
+            { cwd, encoding: 'utf8', env: { ...process.env, DIST_TAG: distTag } }
+        );
+    for (const tag of ['latest', 'backfill']) {
+        const result = publish(tag);
+        assert.equal(result.status, 0, result.stderr);
+        assert.match(result.stdout, new RegExp(`publish .* --tag ${tag}`));
+    }
 });

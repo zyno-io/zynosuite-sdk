@@ -1,9 +1,9 @@
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { verifyReleaseOpenApi } from './live-openapi.mjs';
+import { stableReleaseVersion, verifyReleaseOpenApi } from './live-openapi.mjs';
 
 export const githubReleaseRemote = 'ssh://git@github.com/zyno-io/zynosuite-sdk.git';
 
@@ -79,25 +79,67 @@ function createReleaseCommit(cwd, tag, tree, parent, sourceCommit) {
     return git(cwd, ['commit-tree', tree, ...(parent ? ['-p', parent] : []), '-m', message], { env });
 }
 
-/** Publish exactly one approved commit and version; never mirror development branches. */
-export function mirrorApprovedRelease({ cwd, approvedTag, commit, branch = 'main', source = 'origin', destination, candidate }) {
+function isAncestor(cwd, older, newer) {
+    const result = spawnSync('git', ['merge-base', '--is-ancestor', older, newer], { cwd, encoding: 'utf8' });
+    if (result.error) throw result.error;
+    if (result.status > 1 || result.status === null) throw new Error(`Cannot compare release history: ${result.stderr.trim()}`);
+    return result.status === 0;
+}
+
+function compareVersions(left, right) {
+    const previous = right.split('.').map(BigInt);
+    for (const [index, part] of left.split('.').map(BigInt).entries()) {
+        if (part !== previous[index]) return part > previous[index] ? 1 : -1;
+    }
+    return 0;
+}
+
+function readPublicRelease(cwd, publicCommit) {
+    try {
+        const message = git(cwd, ['show', '-s', '--format=%B', publicCommit]);
+        const [, tag] = /^Release (v[^\s]+)$/m.exec(message) ?? [];
+        const [, sourceCommit] = /^Source-Commit: ([a-f0-9]{40})$/m.exec(message) ?? [];
+        const version = stableReleaseVersion(tag);
+        const manifest = JSON.parse(git(cwd, ['show', `${publicCommit}:release/manifest.json`]));
+        if (sourceCommit && manifest.sourceCommit === sourceCommit && manifest.version === version && manifest.channel === 'production') {
+            return { tag, sourceCommit, version };
+        }
+    } catch {
+        // Only curated exports have release metadata and a matching source trailer.
+    }
+    throw new Error('Public commit is not an approved SDK release export');
+}
+
+/** Publish an approved tag without sharing internal commit history. */
+export function mirrorApprovedRelease({ cwd, approvedTag: tag, commit, source = 'origin', destination, candidate }) {
+    const version = stableReleaseVersion(tag);
     if (!/^[a-f0-9]{40}$/.test(commit ?? '') || git(cwd, ['rev-parse', 'HEAD']) !== commit) throw new Error('Release commit must match checkout');
+    const tagRef = `refs/tags/${tag}`;
+    const mainRef = 'refs/heads/main';
+    const internal = remoteRefs(cwd, source);
+    if (tagCommit(internal, tag) !== commit) throw new Error(`GitLab tag ${tag} must point to the checkout`);
+    git(cwd, ['fetch', '--no-tags', source, mainRef]);
+    if (!isAncestor(cwd, commit, 'FETCH_HEAD')) throw new Error('Release tag must point to a commit on GitLab main');
+
     const pkg = JSON.parse(git(cwd, ['show', `${commit}:package.json`]));
-    if (!candidate) throw new Error('No prepared SDK release candidate');
     const manifestSource = readFileSync(join(candidate, 'manifest.json'), 'utf8');
     const manifest = JSON.parse(manifestSource);
-    const { version, channel, sourceCommit, previousPublicHead, contractSha256 } = manifest;
-    const versionPattern = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/;
-    if (!versionPattern.test(version) || channel !== 'production') throw new Error('The public mirror requires a stable release');
-    const tag = `v${version}`;
-    if (approvedTag !== tag) throw new Error(`Explicit approval must name ${tag}`);
-    if (sourceCommit !== commit || !/^[a-f0-9]{64}$/.test(contractSha256)) throw new Error('SDK release candidate does not match checkout');
+    if (
+        manifest.version !== version ||
+        manifest.channel !== 'production' ||
+        manifest.sourceCommit !== commit ||
+        !/^[a-f0-9]{64}$/.test(manifest.contractSha256)
+    )
+        throw new Error('SDK release candidate does not match the approved tag');
     const archive = readFileSync(join(candidate, 'openapi.json.gz'));
     verifyReleaseOpenApi(archive, manifest);
-    const internal = remoteRefs(cwd, source);
-    if (internal.get(`refs/heads/${branch}`) !== commit) throw new Error('Release pipeline is stale: checkout is no longer the release branch head');
-    // A CI runner's Git defaults can rewrite GitHub URLs to HTTPS and use an OAuth credential without workflow access.
-    // The public mirror always uses the repository deploy key. Keep the internal GitLab push on its existing transport.
+    const tree = exportTree(cwd, commit, {
+        'package.json': JSON.stringify({ ...pkg, version }, null, 4) + '\n',
+        'release/manifest.json': manifestSource,
+        'release/openapi.json.gz': archive
+    });
+
+    // Keep release authentication on the repository deploy key even on runners with HTTPS URL rewrites.
     let publicOptions;
     if (destination === githubReleaseRemote) {
         const env = { ...process.env, GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_COUNT: '0', GIT_ALLOW_PROTOCOL: 'ssh' };
@@ -106,63 +148,50 @@ export function mirrorApprovedRelease({ cwd, approvedTag, commit, branch = 'main
     }
     const publicRefs = remoteRefs(cwd, destination, publicOptions);
     for (const ref of publicRefs.keys()) {
-        if (ref.startsWith('refs/heads/') && ref !== 'refs/heads/main') throw new Error('Public repository contains a development branch');
+        if (ref.startsWith('refs/heads/') && ref !== mainRef) throw new Error('Public repository contains a development branch');
     }
-    const internalTag = tagCommit(internal, tag);
-    if (internalTag && internalTag !== commit) throw new Error(`Immutable release tag ${tag} already points to another commit`);
-    const publicHead = publicRefs.get('refs/heads/main');
     const publicTag = tagCommit(publicRefs, tag);
-    if (!publicTag && (publicHead ?? null) !== previousPublicHead) throw new Error('SDK release candidate is stale: public main has advanced');
-    const tree = exportTree(cwd, commit, {
-        'package.json': JSON.stringify({ ...pkg, version }, null, 4) + '\n',
-        'release/manifest.json': manifestSource,
-        'release/openapi.json.gz': archive
-    });
-    let releaseCommit;
-    if (publicHead) git(cwd, ['fetch', '--no-tags', destination, 'refs/heads/main'], publicOptions);
+    const publicHead = publicRefs.get(mainRef);
+    const matchesExport = publicCommit => {
+        const release = readPublicRelease(cwd, publicCommit);
+        return release.tag === tag && release.sourceCommit === commit && git(cwd, ['show', '-s', '--format=%T', publicCommit]) === tree;
+    };
     if (publicTag) {
-        if (
-            publicTag !== publicHead ||
-            git(cwd, ['show', '-s', '--format=%T', publicHead]) !== tree ||
-            !git(cwd, ['show', '-s', '--format=%B', publicHead]).split('\n').includes(`Source-Commit: ${commit}`)
-        )
-            throw new Error(`Immutable release tag ${tag} does not match this approved export`);
-        releaseCommit = publicTag;
-    } else {
-        if (
-            publicHead &&
-            (!git(cwd, ['show', '-s', '--format=%B', publicHead])
-                .split('\n')
-                .some(line => /^Source-Commit: [a-f0-9]{40}$/.test(line)) ||
-                ![...publicRefs.keys()].some(
-                    ref => /^refs\/tags\/v[^^]+$/.test(ref) && tagCommit(publicRefs, ref.slice('refs/tags/'.length)) === publicHead
-                ))
-        )
-            throw new Error('Public main is not an approved release commit');
-        releaseCommit = createReleaseCommit(cwd, tag, tree, publicHead, commit);
+        git(cwd, ['fetch', '--no-tags', destination, tagRef], publicOptions);
+        if (!matchesExport(publicTag)) throw new Error(`Immutable release tag ${tag} does not match this approved export`);
+        return { tag, commit: publicTag };
     }
-    // An existing local tag must agree too. Never force-update either remote.
-    const localTag = git(cwd, ['tag', '--list', tag]) ? git(cwd, ['rev-parse', `${tag}^{commit}`]) : undefined;
-    if (localTag && localTag !== commit) throw new Error('Local release tag points to another commit');
-    if (!localTag) git(cwd, ['tag', tag, commit]);
-    git(cwd, ['push', '--quiet', source, `refs/tags/${tag}:refs/tags/${tag}`]);
-    git(cwd, ['push', '--quiet', '--atomic', destination, `${releaseCommit}:refs/heads/main`, `${releaseCommit}:refs/tags/${tag}`], publicOptions);
+
+    let releaseCommit;
+    if (publicHead) {
+        git(cwd, ['fetch', '--no-tags', destination, mainRef], publicOptions);
+        const head = readPublicRelease(cwd, publicHead);
+        if (tagCommit(publicRefs, head.tag) !== publicHead) {
+            if (!matchesExport(publicHead)) throw new Error('Public main has an unfinished SDK release. Retry its tag pipeline first.');
+            releaseCommit = publicHead;
+        } else if (!isAncestor(cwd, head.sourceCommit, commit) || compareVersions(version, head.version) <= 0) {
+            // An older release is still available by its tag, while main remains on the current SDK.
+            releaseCommit = createReleaseCommit(cwd, tag, tree, undefined, commit);
+        }
+    }
+    if (!releaseCommit) {
+        releaseCommit = createReleaseCommit(cwd, tag, tree, publicHead, commit);
+        git(cwd, ['push', '--quiet', destination, `${releaseCommit}:${mainRef}`], publicOptions);
+    }
+    // A standalone tag push starts GitHub Actions even when the repository was empty.
+    git(cwd, ['push', '--quiet', destination, `${releaseCommit}:${tagRef}`], publicOptions);
     return { tag, commit: releaseCommit };
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
-    if (process.env.CI_COMMIT_BRANCH !== '_production' || process.env.CI_COMMIT_REF_PROTECTED !== 'true') {
-        throw new Error('Public releases require protected _production');
+    if (process.env.CI_PIPELINE_SOURCE !== 'push' || process.env.CI_COMMIT_REF_PROTECTED !== 'true') {
+        throw new Error('Public releases require a push to a protected stable tag');
     }
-    const candidate = resolve('.working/release');
-    const manifest = JSON.parse(readFileSync(join(candidate, 'manifest.json'), 'utf8'));
-    const approvedTag = process.env.CI_PIPELINE_SOURCE === 'push' ? `v${manifest.version}` : process.env.SDK_APPROVED_RELEASE;
     const result = mirrorApprovedRelease({
         cwd: process.cwd(),
-        approvedTag,
+        approvedTag: process.env.CI_COMMIT_TAG,
         commit: process.env.CI_COMMIT_SHA,
-        branch: '_production',
-        candidate,
+        candidate: resolve('.working/release'),
         destination: githubReleaseRemote
     });
     console.log(`Published approved release ${result.tag} at ${result.commit}`);

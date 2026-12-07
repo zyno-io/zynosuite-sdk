@@ -9,7 +9,7 @@ import { fileURLToPath } from 'node:url';
 const script = fileURLToPath(new URL('../scripts/publish-internal-alpha.mjs', import.meta.url));
 const sourceCommit = 'a'.repeat(40);
 
-test('protected _dev publishes the tested archive only to the internal alpha tag', t => {
+test('protected main publishes the tested archive only to the internal alpha tag', t => {
     const cwd = mkdtempSync(join(tmpdir(), 'zyno-internal-alpha-'));
     t.after(() => rmSync(cwd, { recursive: true, force: true }));
     const registry = 'https://npm.s24.dev/';
@@ -23,7 +23,7 @@ test('protected _dev publishes the tested archive only to the internal alpha tag
     );
     execFileSync('tar', ['-czf', '.working/release/sdk.tgz', 'package/package.json'], { cwd });
     const trace = join(cwd, 'npm.log');
-    writeFileSync(join(cwd, 'git'), `#!/bin/sh\nprintf '%s\\trefs/heads/_dev\\n' "${sourceCommit}"\n`, { mode: 0o700 });
+    writeFileSync(join(cwd, 'git'), `#!/bin/sh\nprintf '%s\\trefs/heads/main\\n' "${sourceCommit}"\n`, { mode: 0o700 });
     writeFileSync(
         join(cwd, 'npm'),
         `#!/bin/sh
@@ -38,7 +38,7 @@ fi
     const env = {
         ...process.env,
         PATH: cwd + delimiter + process.env.PATH,
-        CI_COMMIT_BRANCH: '_dev',
+        CI_COMMIT_BRANCH: 'main',
         CI_COMMIT_REF_PROTECTED: 'true',
         CI_COMMIT_SHA: sourceCommit,
         CI_PIPELINE_IID: '42',
