@@ -1,0 +1,11 @@
+{
+  "schemaVersion": 1,
+  "version": "0.1.0",
+  "channel": "production",
+  "url": "https://api.zyno.app/openapi.json",
+  "sourceCommit": "d142ad15fb4bd6cf3c52a4f4ed5b35a85f495520",
+  "previousPublicHead": null,
+  "previousVersion": null,
+  "openapiSha256": "2f35950f9396660ed018c16b4029164e4a10aa5fa07730415285343bb7286147",
+  "contractSha256": "f318b1cea39d229f1c86543799387d8e4eea2876d31fbe6fe9c396d2b4a0a924"
+}

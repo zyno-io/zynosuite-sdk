@@ -1,0 +1,29 @@
+{
+    "formatVersion": 1,
+    "appId": "example-app",
+    "schemaDigest": "example-contact-manifest-digest",
+    "views": { "public": {}, "member": {}, "owned": {} },
+    "crmContact": {
+        "key": "contact",
+        "typeId": "example-contact-type",
+        "definitionId": "example-contact-definition",
+        "schemaDigest": "example-contact-digest",
+        "fields": [
+            { "id": "contact-nickname-id", "alias": "nickname", "type": "text", "optional": true },
+            {
+                "id": "contact-topics-id",
+                "alias": "topics",
+                "type": "multiSelect",
+                "options": [{ "value": "news" }, { "value": "offers" }],
+                "optional": true
+            },
+            {
+                "id": "contact-membership-id",
+                "alias": "membership",
+                "type": "enum",
+                "options": [{ "value": "standard" }, { "value": "gold" }]
+            }
+        ],
+        "writeFieldIds": ["contact-nickname-id", "contact-topics-id"]
+    }
+}
