@@ -103,7 +103,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          ARCHIVE="package/zynosuite-sdk.tgz"
+          ARCHIVE="$PWD/package/zynosuite-sdk.tgz"
           VERSION="$(tar -xOf "$ARCHIVE" package/package.json | node --input-type=module --eval "let value=''; for await (const chunk of process.stdin) value += chunk; process.stdout.write(JSON.parse(value).version)")"
           PACKAGE="@zyno-io/zynosuite-sdk@$VERSION"
           if npm view "$PACKAGE" version --registry=https://registry.npmjs.org/ >/dev/null 2>&1; then

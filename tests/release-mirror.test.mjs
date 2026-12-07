@@ -300,6 +300,7 @@ test('an existing npm version must match the tested release archive byte for byt
                 `
                   npm() {
                     if [ "$1" = view ]; then return 1; fi
+                    if [ "$2" != "$PWD/package/zynosuite-sdk.tgz" ]; then return 9; fi
                     printf '%s\n' "$*"
                   }
                   ${step.run}
